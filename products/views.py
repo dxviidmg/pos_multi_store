@@ -1169,6 +1169,21 @@ class CashFlowViewSet(viewsets.ModelViewSet):
         response_serializer = CashFlowSerializer(instance)
         return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
+    def _reject_if_refund(self):
+        # El corte de caja identifica las devoluciones por su concepto
+        if self.get_object().concept.startswith("Devolución"):
+            raise ValidationError(
+                {"detail": "Los movimientos de devolución no se pueden modificar."}
+            )
+
+    def update(self, request, *args, **kwargs):
+        self._reject_if_refund()
+        return super().update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        self._reject_if_refund()
+        return super().destroy(request, *args, **kwargs)
+
 
 class ProductDeleteView(APIView):
     @transaction.atomic

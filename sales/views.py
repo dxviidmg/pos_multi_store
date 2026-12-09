@@ -551,11 +551,27 @@ class SaleCancelView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+    def _refund_previous_days(self, request, sale, concept, amount):
+        """Registra la salida de caja de hoy por dinero cobrado en días anteriores.
+
+        El corte de caja usa el concepto (`Devolución venta #N` / `Devolución
+        apartado #N`) para seguir contando esos pagos en su día original.
+        """
+        if amount > 0:
+            CashFlow.objects.create(
+                store=sale.store,
+                concept=concept,
+                transaction_type="S",
+                amount=amount,
+                user=request.user,
+            )
+
     def _cancel_full(self, request, sale):
         if sale.sale_type == "A":
             return self._cancel_reservation(request, sale)
 
         logs = []
+        today = timezone.now().date()
         with transaction.atomic():
             for ps in sale.products_sale.all():
                 sp = StoreProduct.objects.select_for_update().get(
@@ -569,6 +585,14 @@ class SaleCancelView(APIView):
                     previous_stock=previous_stock, updated_stock=sp.stock,
                     action="E", movement="DE",
                 ))
+
+            previous_days_amount = (
+                sale.payments.exclude(created_at__date=today)
+                .aggregate(total=Sum("amount"))["total"] or 0
+            )
+            self._refund_previous_days(
+                request, sale, f"Devolución venta #{sale.pk}", previous_days_amount
+            )
 
             sale.products_sale.all().delete()
             sale.is_canceled = True
@@ -591,15 +615,27 @@ class SaleCancelView(APIView):
                 .aggregate(total=Sum("amount"))["total"] or 0
             )
 
-            # Crear CashFlow de salida solo por pagos de días anteriores
-            if previous_days_amount > 0:
-                CashFlow.objects.create(
-                    store=sale.store,
-                    concept=f"Devolución apartado #{sale.pk}",
-                    transaction_type="S",
-                    amount=previous_days_amount,
-                    user=request.user,
-                )
+            self._refund_previous_days(
+                request, sale, f"Devolución apartado #{sale.pk}", previous_days_amount
+            )
+
+            # Un apartado concluido ya descontó el stock: se regresa al cancelarlo.
+            # Uno en curso nunca lo descontó, así que no hay nada que regresar.
+            if not sale.reservation_in_progress:
+                logs = []
+                for ps in sale.products_sale.all():
+                    sp = StoreProduct.objects.select_for_update().get(
+                        store=sale.store, product=ps.product
+                    )
+                    previous_stock = sp.stock
+                    sp.stock += ps.quantity
+                    sp.save()
+                    logs.append(StoreProductLog(
+                        store_product=sp, user=request.user,
+                        previous_stock=previous_stock, updated_stock=sp.stock,
+                        action="E", movement="DE",
+                    ))
+                StoreProductLog.objects.bulk_create(logs)
 
             sale.is_canceled = True
             sale.reason_cancel = request.data.get("reason_cancel", "")
@@ -651,7 +687,10 @@ class SaleCancelView(APIView):
             sale.has_return = True
             sale.reason_return = request.data.get("reason_return", "")
             sale.save(update_fields=["total", "has_return", "reason_return"])
-            Payment.objects.filter(sale=sale).update(amount=new_total)
+            # Los pagos originales no se tocan: el dinero devuelto sale de la caja de hoy
+            self._refund_previous_days(
+                request, sale, f"Devolución venta #{sale.pk}", cash_back
+            )
             StoreProductLog.objects.bulk_create(logs)
 
         return Response(

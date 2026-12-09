@@ -1,9 +1,30 @@
 from collections import defaultdict
 
-from django.db.models import Q, Sum
+from django.db.models import CharField, Exists, OuterRef, Q, Sum, Value
+from django.db.models.functions import Cast, Concat, TruncDate
 
 from products.models import CashFlow
 from .models import Sale, Payment, ProductSale
+
+
+def _counted_payments(store):
+    """Pagos de la sucursal que cuentan en el corte de su día.
+
+    Los de ventas canceladas no cuentan, salvo los cobrados antes del día de la
+    devolución: ese dinero sí entró y la devolución sale de la caja del día en que
+    ocurre (`CashFlow` con concepto `Devolución venta|apartado #N`).
+    """
+    sale_id = Cast(OuterRef("sale_id"), CharField())
+    refunded_later = CashFlow.objects.filter(
+        Q(concept=Concat(Value("Devolución venta #"), sale_id))
+        | Q(concept=Concat(Value("Devolución apartado #"), sale_id)),
+        store=store,
+        transaction_type="S",
+        created_at__date__gt=TruncDate(OuterRef("created_at")),
+    )
+    return Payment.objects.filter(sale__store=store).annotate(
+        refunded_later=Exists(refunded_later)
+    ).filter(Q(sale__is_canceled=False) | Q(refunded_later=True))
 
 
 def calculate_cash_summary(store, date=None, start_date=None, end_date=None):
@@ -41,26 +62,19 @@ def calculate_cash_summary(store, date=None, start_date=None, end_date=None):
     total_profit = sum(sale.get_profit() for sale in sales)
 
     # --- Pagos de ventas normales (del período) ---
-    sale_payments = Payment.objects.filter(
-        sale__store=store,
-        sale__is_canceled=False,
+    sale_payments = _counted_payments(store).filter(
         sale__sale_type="V",
     ).filter(date_filter)
     total_sold = sale_payments.aggregate(total=Sum("amount"))["total"] or 0
 
     # --- Pagos de apartados (abonos del período) ---
-    reservation_payments = Payment.objects.filter(
-        sale__store=store,
-        sale__is_canceled=False,
+    reservation_payments = _counted_payments(store).filter(
         sale__sale_type="A",
     ).filter(date_filter)
     total_reservations = reservation_payments.aggregate(total=Sum("amount"))["total"] or 0
 
     # --- Todos los pagos del día (ventas + apartados) por método ---
-    all_payments = Payment.objects.filter(
-        sale__store=store,
-        sale__is_canceled=False,
-    ).filter(date_filter)
+    all_payments = _counted_payments(store).filter(date_filter)
 
     all_payments_grouped = all_payments.values("payment_method").annotate(
         total_amount=Sum("amount")
