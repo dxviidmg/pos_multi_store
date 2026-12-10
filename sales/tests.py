@@ -4,6 +4,7 @@ from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from products.models import Brand, Product, Store, StoreProduct
@@ -78,3 +79,50 @@ class SaleCancelTests(BaseSaleTests):
             self.post({"id": sale.id, "is_canceled": True})
         self.assertEqual(CashFlow.objects.count(), 0)
 
+
+class ExchangeTests(BaseSaleTests):
+    def new_sale(self, exchange):
+        return self.c.post("/api/sale/", {
+            "total": 30,
+            "store_products": [{"id": self.sp.id, "quantity": 1, "price": 30}],
+            "payments": [{"payment_method": "EF", "amount": 30}],
+            "sale_exchange": exchange,
+            "reservation_in_progress": False,
+        }, format="json", **self.h)
+
+    def summary(self):
+        r = self.c.get("/api/cash/summary/", {"date": timezone.localdate().isoformat()}, **self.h)
+        return {row["name"]: row["amount"] for row in r.data}
+
+    def test_exchange_returns_original(self):
+        sale, ps = self.mk()
+        self.sp.stock = 8
+        self.sp.save()
+        r = self.new_sale({"id": sale.id})
+        self.assertEqual(r.status_code, 201, r.data)
+        sale.refresh_from_db()
+        self.assertTrue(sale.has_return)
+        self.assertEqual(sale.total, 0)
+        self.sp.refresh_from_db()
+        self.assertEqual(self.sp.stock, 8 + 2 - 1)
+        self.assertEqual(CashFlow.objects.get().amount, 20)
+        summary = self.summary()
+        self.assertEqual(summary["Devoluciones incluidas en Salidas (1)"], 20)
+
+    def test_exchange_partial_products(self):
+        sale, ps = self.mk()
+        r = self.new_sale({"id": sale.id, "products_to_return": {str(ps.id): 1}})
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(CashFlow.objects.get().amount, 10)
+
+    def test_exchange_invalid_rolls_back(self):
+        sale, ps = self.mk(is_canceled=True)
+        r = self.new_sale({"id": sale.id})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(Sale.objects.count(), 1)
+        self.sp.refresh_from_db()
+        self.assertEqual(self.sp.stock, 10)
+
+    def test_no_exchange(self):
+        self.assertEqual(self.new_sale({"refunded": 0, "payment": 0}).status_code, 201)
+        self.assertEqual(CashFlow.objects.count(), 0)

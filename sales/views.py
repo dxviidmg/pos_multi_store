@@ -9,7 +9,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from rest_framework import status, viewsets
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -122,7 +122,7 @@ class SaleViewSet(viewsets.ModelViewSet):
         payments_data = self.request.data.get("payments")
 
         reference_payment = self.request.data.get("reference_payment")
-        sale_exchange = self.request.data.get("sale_exchange")
+        sale_exchange = self.request.data.get("sale_exchange") or {}
 
         reservation_in_progress = self.request.data.get("reservation_in_progress")
 
@@ -238,22 +238,8 @@ class SaleViewSet(viewsets.ModelViewSet):
                 }
                 Payment.objects.create(**data)
 
-            if "id" in sale_exchange:
-                created_dt = datetime.fromisoformat(sale_exchange['created_at']).date()
-                today = datetime.today().date()
-
-                if created_dt != today:
-                    cash_flow_data = {
-                        "amount": sale_exchange["refunded"],
-                        "transaction_type": "S",
-                        "concept": "Diferencia entre compra "
-                        + str(sale_instance.pk)
-                        + " devolución "
-                        + str(sale_exchange["id"]),
-                        "user": seller,
-                        "store": store,
-                    }
-                    CashFlow.objects.create(**cash_flow_data)
+            if sale_exchange and sale_exchange.get("id"):
+                self._return_exchange_sale(sale_exchange, store, seller)
 
         if reservation_in_progress:
             notify_store(store, store.tenant_id, {
@@ -268,6 +254,31 @@ class SaleViewSet(viewsets.ModelViewSet):
             })
 
         return sale_instance
+
+    def _return_exchange_sale(self, sale_exchange, store, user):
+        """Cambio de mercancía: devuelve la venta original (todo o los productos indicados).
+
+        Corre dentro de la transacción de la venta nueva: si algo falla no se guarda nada.
+        """
+        original = (
+            Sale.objects.select_for_update()
+            .filter(id=sale_exchange["id"], store=store)
+            .first()
+        )
+        if original is None:
+            raise NotFound("Venta del cambio no encontrada.")
+        if original.is_canceled or original.reservation_in_progress:
+            raise ValidationError(
+                {"error": "La venta del cambio está cancelada o es un apartado en curso."}
+            )
+
+        raw_quantities = sale_exchange.get("products_to_return") or {
+            str(ps.pk): ps.quantity for ps in original.products_sale.all()
+        }
+        quantities, products_to_return = validate_return_quantities(original, raw_quantities)
+        return_products(
+            original, quantities, products_to_return, user, "Cambio de mercancía"
+        )
 
     def get_object(self):
         store = self.request.store
