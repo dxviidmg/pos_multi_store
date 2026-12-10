@@ -22,7 +22,7 @@ from products.import_utils import (
     validate_quantities,
 )
 from products.models import CashFlow, Product, Store, StoreProduct
-from .cash_summary_utils import calculate_cash_summary
+from .cash_summary_utils import counted_payments, calculate_cash_summary
 from .models import Sale, ProductSale, Payment
 from .refunds import register_cash_refund, return_products, validate_return_quantities
 from .serializers import SaleSerializer, SaleCreateSerializer, SaleAuditSerializer
@@ -888,9 +888,8 @@ class StoresCashSummaryView(APIView):
 
         # 1 — Pagos de ventas normales agrupados por tienda y método
         sold_payments = (
-            Payment.objects.filter(
-                sale__store_id__in=store_ids,
-                sale__is_canceled=False,
+            counted_payments(store_ids)
+            .filter(
                 sale__sale_type="V",
                 created_at__date__range=date_range,
             )
@@ -903,9 +902,8 @@ class StoresCashSummaryView(APIView):
 
         # 1b — Pagos de apartados agrupados por tienda y método
         reserved_payments = (
-            Payment.objects.filter(
-                sale__store_id__in=store_ids,
-                sale__is_canceled=False,
+            counted_payments(store_ids)
+            .filter(
                 sale__sale_type="A",
                 created_at__date__range=date_range,
             )

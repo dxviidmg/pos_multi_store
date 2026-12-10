@@ -7,8 +7,8 @@ from products.models import CashFlow
 from .models import Sale, Payment, ProductSale
 
 
-def _counted_payments(store):
-    """Pagos de la sucursal que cuentan en el corte de su día.
+def counted_payments(store_ids):
+    """Pagos de las sucursales (lista de ids) que cuentan en el corte de su día.
 
     Los de ventas canceladas no cuentan, salvo los cobrados antes del día de la
     devolución: ese dinero sí entró y la devolución sale de la caja del día en que
@@ -18,11 +18,11 @@ def _counted_payments(store):
     refunded_later = CashFlow.objects.filter(
         Q(concept=Concat(Value("Devolución venta #"), sale_id))
         | Q(concept=Concat(Value("Devolución apartado #"), sale_id)),
-        store=store,
+        store_id=OuterRef("sale__store_id"),
         transaction_type="S",
         created_at__date__gt=OuterRef("payment_date"),
     )
-    return Payment.objects.filter(sale__store=store).annotate(
+    return Payment.objects.filter(sale__store_id__in=store_ids).annotate(
         payment_date=TruncDate("created_at")
     ).annotate(
         refunded_later=Exists(refunded_later)
@@ -70,19 +70,19 @@ def calculate_cash_summary(store, date=None, start_date=None, end_date=None):
     total_profit = sum(sale.get_profit() for sale in sales)
 
     # --- Pagos de ventas normales (del período) ---
-    sale_payments = _counted_payments(store).filter(
+    sale_payments = counted_payments([store.id]).filter(
         sale__sale_type="V",
     ).filter(date_filter)
     total_sold = sale_payments.aggregate(total=Sum("amount"))["total"] or 0
 
     # --- Pagos de apartados (abonos del período) ---
-    reservation_payments = _counted_payments(store).filter(
+    reservation_payments = counted_payments([store.id]).filter(
         sale__sale_type="A",
     ).filter(date_filter)
     total_reservations = reservation_payments.aggregate(total=Sum("amount"))["total"] or 0
 
     # --- Todos los pagos del día (ventas + apartados) por método ---
-    all_payments = _counted_payments(store).filter(date_filter)
+    all_payments = counted_payments([store.id]).filter(date_filter)
 
     all_payments_grouped = all_payments.values("payment_method").annotate(
         total_amount=Sum("amount")
@@ -229,7 +229,8 @@ def calculate_cash_summary_by_department(
 
     # Agrupar montos reales por método
     payments_summary = (
-        related_payments.values("payment_method")
+        counted_payments([store.id]).filter(date_filter2)
+        .values("payment_method")
         .annotate(total=Sum("amount"))
         .values_list("payment_method", "total")
     )

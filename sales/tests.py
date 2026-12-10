@@ -182,3 +182,21 @@ class ReservationPaymentTests(BaseSaleTests):
         Sale.objects.filter(pk=sale.pk).update(is_canceled=True)
         self.assertEqual(self.pay(sale, 30, True).status_code, 400)
 
+
+class CashSummaryTests(BaseSaleTests):
+
+    def test_bulk_counts_refunded_payment_on_original_day(self):
+        sale, _ = self.mk()
+        yesterday = timezone.now() - timezone.timedelta(days=1)
+        Sale.objects.filter(pk=sale.pk).update(created_at=yesterday)
+        Payment.objects.filter(sale=sale).update(created_at=yesterday)
+        self.assertEqual(self.post({"id": sale.id, "is_canceled": True}).status_code, 200)
+
+        day = yesterday.astimezone(timezone.get_current_timezone()).date().isoformat()
+        r = self.c.get("/api/stores-cash-summary/", {"start_date": day, "end_date": day})
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data["totals"]["EF"], 20)
+        today = timezone.localdate().isoformat()
+        r = self.c.get("/api/stores-cash-summary/", {"start_date": today, "end_date": today})
+        self.assertEqual(r.data["totals"]["EF"], 0)
+        self.assertEqual(r.data["totals"]["cash"], -20)
