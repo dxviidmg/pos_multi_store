@@ -461,10 +461,8 @@ class SaleImportValidationView(APIView):
             return Response(validation_results, status=status.HTTP_200_OK)
 
         except ValueError as e:
-            print(e)
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
-            print(e)
             return Response(
                 {"error": f"Unexpected error: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -502,74 +500,73 @@ class SaleImportView(APIView):
             validate_store_product_columns(df)
             df = rename_store_product_columns(df)
 
-            logs = []  # Lista para almacenar registros de StoreProductLog
+            with transaction.atomic():
+                logs = []  # Lista para almacenar registros de StoreProductLog
 
-            for _, row in df.iterrows():
-                code = row["code"]
-                quantity = row["quantity"]
+                for _, row in df.iterrows():
+                    code = row["code"]
+                    quantity = row["quantity"]
 
-                # Obtener el producto y la relación StoreProduct
-                product = Product.objects.get(code=code, brand__tenant=tenant)
-                store_product = StoreProduct.objects.select_for_update().get(product=product, store=store)
+                    # Obtener el producto y la relación StoreProduct
+                    product = Product.objects.get(code=code, brand__tenant=tenant)
+                    store_product = StoreProduct.objects.select_for_update().get(product=product, store=store)
 
-                previous_stock = store_product.stock
-                updated_stock = previous_stock - quantity
+                    previous_stock = store_product.stock
+                    updated_stock = previous_stock - quantity
 
-                # Validar que el stock no sea negativo
-                if updated_stock < 0:
-                    raise ValueError(
-                        f"Insufficient stock for product {product.name} (Code: {code})."
+                    # Validar que el stock no sea negativo
+                    if updated_stock < 0:
+                        raise ValueError(
+                            f"Insufficient stock for product {product.name} (Code: {code})."
+                        )
+
+                    # Actualizar el stock del producto
+                    store_product.stock = updated_stock
+                    store_product.save()
+
+                    # Crear el log correspondiente
+                    logs.append(
+                        StoreProductLog(
+                            store_product=store_product,
+                            user=seller,
+                            previous_stock=previous_stock,
+                            updated_stock=updated_stock,
+                            action="S",  # Acción: Salida
+                            movement="VE",  # Movimiento: Venta
+                        )
                     )
 
-                # Actualizar el stock del producto
-                store_product.stock = updated_stock
-                store_product.save()
-
-                # Crear el log correspondiente
-                logs.append(
-                    StoreProductLog(
-                        store_product=store_product,
-                        user=seller,
-                        previous_stock=previous_stock,
-                        updated_stock=updated_stock,
-                        action="S",  # Acción: Salida
-                        movement="VE",  # Movimiento: Venta
+                    # Calcular el total de la venta y registrar la venta
+                    total = product.unit_price * quantity
+                    sale_instance = Sale.objects.create(
+                        store=store, total=total, seller=seller
                     )
-                )
 
-                # Calcular el total de la venta y registrar la venta
-                total = product.unit_price * quantity
-                sale_instance = Sale.objects.create(
-                    store=store, total=total, seller=seller
-                )
+                    # Crear la relación ProductSale
+                    data = {
+                        "sale": sale_instance,
+                        "product": product,
+                        "quantity": quantity,
+                        "price": product.unit_price,
+                    }
+                    ProductSale.objects.create(**data)
 
-                # Crear la relación ProductSale
-                data = {
-                    "sale": sale_instance,
-                    "product": product,
-                    "quantity": quantity,
-                    "price": product.unit_price,
-                }
-                ProductSale.objects.create(**data)
+                    # Crear la relación Payment
+                    data = {
+                        "sale": sale_instance,
+                        "payment_method": "EF",  # Método de pago por defecto
+                        "amount": total,
+                    }
+                    Payment.objects.create(**data)
 
-                # Crear la relación Payment
-                data = {
-                    "sale": sale_instance,
-                    "payment_method": "EF",  # Método de pago por defecto
-                    "amount": total,
-                }
-                Payment.objects.create(**data)
-
-            # Guardar los logs en la base de datos
-            StoreProductLog.objects.bulk_create(logs)
+                # Guardar los logs en la base de datos
+                StoreProductLog.objects.bulk_create(logs)
 
             return Response({}, status=status.HTTP_200_OK)
 
         except ValueError as e:
-            print(e)
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
-            print(e)
             return Response(
                 {"error": f"Unexpected error: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
