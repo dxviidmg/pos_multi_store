@@ -372,8 +372,16 @@ class SaleViewSet(viewsets.ModelViewSet):
 @method_decorator(get_store(), name="dispatch")
 class CashSummaryView(APIView):
     def get(self, request):
-        date = request.GET.get("date")
+        date = request.GET.get("date") or timezone.localdate().isoformat()
         store = request.store
+
+        try:
+            datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            return Response(
+                {"error": "Fecha inválida. Usa el formato AAAA-MM-DD."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         response_data = calculate_cash_summary(store, date)
 
@@ -1053,10 +1061,10 @@ class DuplicateSalesView(APIView):
         else:
             stores = Store.objects.filter(tenant=tenant)
 
-        today = datetime.today()
+        today = timezone.localdate()
 
         sales = Sale.objects.filter(
-            store__in=stores, is_canceled=False, created_at__date=today.date()
+            store__in=stores, is_canceled=False, created_at__date=today
         ).select_related("store").order_by("store", "pk")
 
         duplicates = [s for s in sales.iterator(chunk_size=500) if s.is_repeated()]

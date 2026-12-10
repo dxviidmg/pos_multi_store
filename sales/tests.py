@@ -200,3 +200,7 @@ class CashSummaryTests(BaseSaleTests):
         r = self.c.get("/api/stores-cash-summary/", {"start_date": today, "end_date": today})
         self.assertEqual(r.data["totals"]["EF"], 0)
         self.assertEqual(r.data["totals"]["cash"], -20)
+
+    def test_summary_date_defaults_and_validates(self):
+        self.assertEqual(self.c.get("/api/cash/summary/", **self.h).status_code, 200)
+        self.assertEqual(self.c.get("/api/cash/summary/", {"date": "x"}, **self.h).status_code, 400)
