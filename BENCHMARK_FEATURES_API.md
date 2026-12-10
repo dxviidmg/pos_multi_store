@@ -216,10 +216,13 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
 - El cliente puede ir abonando al apartado con pagos parciales.
 - Cada abono se registra como un nuevo `Payment` asociado a la venta.
 - Se soportan pagos mixtos en los abonos (efectivo, tarjeta, transferencia).
+- El abono siempre se aplica al apartado indicado en la URL (no al `sale_id` del cuerpo) y solo si sigue en curso y no está cancelado.
+- El monto debe ser mayor a 0. Un abono parcial debe ser menor a lo que falta; para liquidar, el pago debe ser igual a lo que falta (menor o mayor se rechaza con 400).
 
 ### 6.3 Liquidación de Apartados
 - Cuando el cliente completa el pago, el apartado se "liquida" (cambia a `reservation_in_progress = False`).
-- En ese momento se descuenta el stock de la tienda y se generan los logs de salida.
+- En ese momento se descuenta el stock de la tienda y se generan los logs de salida. Si falta stock, se rechaza y no se registra el pago.
+- El pago, el stock y los logs se guardan en una sola transacción: un apartado no se puede liquidar dos veces.
 
 ### 6.4 Cancelación de Apartados
 - Si el cliente cancela, se maneja la devolución del dinero:
@@ -286,11 +289,13 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
   - Información de la impresora asignada (marca y modelo).
 - Totales consolidados de todas las tiendas (suma de efectivo, tarjeta, transferencia, ventas, ganancias, etc.).
 - La ganancia por tienda se obtiene sumando la utilidad guardada en cada venta.
+- Los pagos usan la misma regla que el corte individual: el pago de una venta cancelada después sigue contando en su día original y la devolución sale de la caja del día en que ocurre.
 - Optimizado con ~5 queries para manejar muchas tiendas sin degradar rendimiento.
 
 ### 8.3 Corte por Departamento
 - Filtrar el corte de caja por departamento de producto.
 - Muestra solo las ventas cuyos productos pertenecen al departamento seleccionado.
+- Los totales por método de pago usan los mismos pagos contados que el corte individual. Las ventas por producto excluyen las canceladas, por lo que cambian si una venta se cancela después.
 
 ### 8.4 Flujo de Caja (Cash Flow)
 - Registro de movimientos de efectivo independientes de las ventas:
@@ -298,6 +303,7 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
   - **Salidas:** gastos operativos, retiros de efectivo, pagos a proveedores.
 - Cada movimiento registra: concepto (texto libre hasta 50 caracteres), monto, tipo (entrada/salida), usuario que lo registra, tienda.
 - Filtrado por rango de fechas.
+- Los movimientos con concepto "Devolución…" los crea solo el sistema: no se pueden crear, editar ni borrar a mano.
 
 ### 8.5 Ventas Totales por Vendedor
 - Consulta del total de ventas de un vendedor específico en un rango de fechas.
