@@ -1,6 +1,6 @@
 from collections import defaultdict
 
-from django.db.models import CharField, Exists, OuterRef, Q, Sum, Value
+from django.db.models import CharField, Count, Exists, OuterRef, Q, Sum, Value
 from django.db.models.functions import Cast, Concat, TruncDate
 
 from products.models import CashFlow
@@ -51,6 +51,12 @@ def calculate_cash_summary(store, date=None, start_date=None, end_date=None):
     total_income = transaction_sums.get("E", 0)
     total_expenses = transaction_sums.get("S", 0)
     net_cash_flow = total_income - total_expenses
+
+    # --- Devoluciones del período (informativo: ya están dentro de "Salidas") ---
+    refunds = CashFlow.objects.filter(
+        date_filter, store=store, transaction_type="S", concept__startswith="Devolución"
+    ).aggregate(total=Sum("amount"), count=Count("id"))
+    total_refunds = refunds["total"] or 0
 
     # --- Ventas ---
     sales_filter = Q(store=store, reservation_in_progress=False)
@@ -128,6 +134,11 @@ def calculate_cash_summary(store, date=None, start_date=None, end_date=None):
             {
                 "name": "Salidas",
                 "amount": f"-{total_expenses}" if total_expenses else "0",
+                "cashflow_data": True,
+            },
+            {
+                "name": f"Devoluciones incluidas en Salidas ({refunds['count']})",
+                "amount": total_refunds,
                 "cashflow_data": True,
             },
             {
