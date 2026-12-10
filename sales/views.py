@@ -1,6 +1,6 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 from django.db import transaction
@@ -290,62 +290,83 @@ class SaleViewSet(viewsets.ModelViewSet):
         except Sale.DoesNotExist:
             raise NotFound(detail="Sale not found for this store.")
 
-    def perform_update(self, serializer):
-        payment_data = self.request.data.get("payment")
+    def update(self, request, *args, **kwargs):
+        """Abono o liquidación de un apartado en curso.
 
+        El servidor decide si se liquida: solo cuando el abono cubre lo que falta.
+        """
+        payment_data = request.data.get("payment")
         if not payment_data:
             return Response(
                 {"detail": "payment is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        Payment.objects.create(**payment_data)
-        sale_instance = serializer.save()
+        try:
+            amount = Decimal(str(payment_data.get("amount")))
+        except InvalidOperation:
+            raise ValidationError({"error": "Monto inválido."})
+        payment_method = payment_data.get("payment_method")
+        if amount <= 0:
+            raise ValidationError({"error": "El monto debe ser mayor a 0."})
+        if payment_method not in dict(Payment.PAYMENT_METHOD_CHOICES):
+            raise ValidationError({"error": "Método de pago inválido."})
 
-        reservation_in_progress = self.request.data.get("reservation_in_progress")
+        settle = not request.data.get("reservation_in_progress")
+        store = request.store
+        user = request.user
 
-        if not reservation_in_progress:
+        with transaction.atomic():
+            sale = get_object_or_404(
+                Sale.objects.select_for_update(), id=kwargs.get("pk"), store=store
+            )
+            if sale.sale_type != "A" or not sale.reservation_in_progress or sale.is_canceled:
+                raise ValidationError({"error": "Solo se pueden abonar apartados en curso."})
 
-            store = self.request.store
-            seller = self.request.user
-            updated_store_products = []
-            logs = []
-            with transaction.atomic():
+            remaining = sale.total - sale.get_paid()
+            if settle and amount < remaining:
+                raise ValidationError({"error": "El pago no cubre lo que falta del apartado."})
+            if not settle and amount >= remaining:
+                raise ValidationError({"error": "El abono cubre el total: liquida el apartado."})
+            if settle and amount > remaining:
+                raise ValidationError({"error": "El monto excede lo que falta del apartado."})
 
-                for product_sale in sale_instance.products_sale.all():
+            # La referencia solo aplica a pagos que no son efectivo
+            Payment.objects.create(
+                sale=sale,
+                payment_method=payment_method,
+                amount=amount,
+                reference=payment_data.get("reference") if payment_method != "EF" else None,
+            )
+
+            if settle:
+                logs = []
+                for product_sale in sale.products_sale.all():
                     product_store = StoreProduct.objects.select_for_update().get(
                         store=store, product=product_sale.product
                     )
                     previous_stock = product_store.stock
-                    updated_stock = previous_stock - product_sale.quantity
-
-                    # Actualizar el stock del producto
-                    product_store.stock = updated_stock
-                    updated_store_products.append(product_store)
-
-                    # Crear el log correspondiente
+                    if previous_stock < product_sale.quantity:
+                        raise ValidationError(
+                            {"error": f"Stock insuficiente para {product_sale.product.name}."}
+                        )
+                    product_store.stock = previous_stock - product_sale.quantity
+                    product_store.save()
                     logs.append(
                         StoreProductLog(
                             store_product=product_store,
-                            user=seller,
+                            user=user,
                             previous_stock=previous_stock,
-                            updated_stock=(
-                                previous_stock
-                                if reservation_in_progress
-                                else updated_stock
-                            ),
+                            updated_stock=product_store.stock,
                             action="S",
                             movement="VE",
                         )
                     )
-
-                # Actualizar los stocks de los productos en una sola operación
-                if not reservation_in_progress:
-                    StoreProduct.objects.bulk_update(updated_store_products, ["stock"])
-                # Guardar los logs en la base de datos
                 StoreProductLog.objects.bulk_create(logs)
+                sale.reservation_in_progress = False
+                sale.save(update_fields=["reservation_in_progress"])
 
-        return sale_instance
+        return Response(SaleSerializer(sale).data)
 
 
 @method_decorator(get_store(), name="dispatch")

@@ -126,3 +126,59 @@ class ExchangeTests(BaseSaleTests):
     def test_no_exchange(self):
         self.assertEqual(self.new_sale({"refunded": 0, "payment": 0}).status_code, 201)
         self.assertEqual(CashFlow.objects.count(), 0)
+
+
+class ReservationPaymentTests(BaseSaleTests):
+    def reservation(self):
+        sale = Sale.objects.create(
+            store=self.s, seller=self.u, total=100, reservation_in_progress=True, sale_type="A"
+        )
+        ProductSale.objects.create(sale=sale, product=self.p, quantity=2, price=50)
+        Payment.objects.create(sale=sale, payment_method="EF", amount=20)
+        return sale
+
+    def pay(self, sale, amount, in_progress, method="EF", sale_id=None):
+        return self.c.patch(f"/api/sale/{sale.id}/", {
+            "id": sale.id,
+            "payment": {"payment_method": method, "sale_id": sale_id or sale.id, "amount": amount},
+            "reservation_in_progress": in_progress,
+        }, format="json", **self.h)
+
+    def test_partial_payment(self):
+        sale = self.reservation()
+        self.assertEqual(self.pay(sale, 30, True).status_code, 200)
+        self.assertEqual(sale.get_paid(), 50)
+        self.sp.refresh_from_db()
+        self.assertEqual(self.sp.stock, 10)
+
+    def test_settle_deducts_stock_once(self):
+        sale = self.reservation()
+        self.assertEqual(self.pay(sale, 80, False).status_code, 200)
+        self.sp.refresh_from_db()
+        self.assertEqual(self.sp.stock, 8)
+        self.assertEqual(self.pay(sale, 80, False).status_code, 400)
+        self.sp.refresh_from_db()
+        self.assertEqual(self.sp.stock, 8)
+
+    def test_rejects_invalid(self):
+        sale = self.reservation()
+        self.assertEqual(self.pay(sale, 50, False).status_code, 400)  # liquidar sin cubrir
+        self.assertEqual(self.pay(sale, 80, True).status_code, 400)  # abono que cubre el total
+        self.assertEqual(self.pay(sale, 100, False).status_code, 400)  # excede lo que falta
+        self.assertEqual(self.pay(sale, 0, True).status_code, 400)
+        self.assertEqual(self.pay(sale, -5, True).status_code, 400)
+        self.assertEqual(self.pay(sale, 10, True, method="XX").status_code, 400)
+        self.assertEqual(sale.get_paid(), 20)
+
+    def test_ignores_client_sale_id(self):
+        sale = self.reservation()
+        other, _ = self.mk()
+        self.assertEqual(self.pay(sale, 30, True, sale_id=other.id).status_code, 200)
+        self.assertEqual(other.get_paid(), 20)
+        self.assertEqual(sale.get_paid(), 50)
+
+    def test_canceled_reservation(self):
+        sale = self.reservation()
+        Sale.objects.filter(pk=sale.pk).update(is_canceled=True)
+        self.assertEqual(self.pay(sale, 30, True).status_code, 400)
+
