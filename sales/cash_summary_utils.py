@@ -20,9 +20,11 @@ def _counted_payments(store):
         | Q(concept=Concat(Value("Devolución apartado #"), sale_id)),
         store=store,
         transaction_type="S",
-        created_at__date__gt=TruncDate(OuterRef("created_at")),
+        created_at__date__gt=OuterRef("payment_date"),
     )
     return Payment.objects.filter(sale__store=store).annotate(
+        payment_date=TruncDate("created_at")
+    ).annotate(
         refunded_later=Exists(refunded_later)
     ).filter(Q(sale__is_canceled=False) | Q(refunded_later=True))
 
