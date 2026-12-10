@@ -132,7 +132,8 @@ def annotate_stock_info(queryset: QuerySet) -> QuerySet:
     reserved_sales = ProductSale.objects.filter(
         product=OuterRef('product'),
         sale__store=OuterRef('store'),
-        sale__reservation_in_progress=True
+        sale__reservation_in_progress=True,
+        sale__is_canceled=False
     ).values('product', 'sale__store').annotate(
         total=Sum('quantity')
     ).values('total')
