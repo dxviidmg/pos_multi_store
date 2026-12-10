@@ -24,6 +24,7 @@ from products.import_utils import (
 from products.models import CashFlow, Product, Store, StoreProduct
 from .cash_summary_utils import calculate_cash_summary
 from .models import Sale, ProductSale, Payment
+from .refunds import register_cash_refund, return_products, validate_return_quantities
 from .serializers import SaleSerializer, SaleCreateSerializer, SaleAuditSerializer
 from .tasks import get_sales_for_dashboard, get_cancellations_dashboard, get_department_dashboard, get_products_dashboard
 
@@ -539,17 +540,46 @@ class SaleImportView(APIView):
 class SaleCancelView(APIView):
     def post(self, request):
         sale_id = request.data.get("id")
-        sale = get_object_or_404(Sale, id=sale_id)
+        is_canceled = request.data.get("is_canceled")
+        products_to_return = request.data.get("products_to_return")
 
-        if request.data.get("is_canceled"):
-            return self._cancel_full(request, sale)
-        elif request.data.get("products_to_return"):
-            return self._return_partial(request, sale)
-        else:
+        if not is_canceled and not products_to_return:
             return Response(
                 {"detail": "Se requiere is_canceled o products_to_return."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        with transaction.atomic():
+            # Bloquea la venta para que dos cancelaciones simultáneas no dupliquen stock ni caja
+            sale = (
+                Sale.objects.select_for_update()
+                .filter(id=sale_id, store=request.store)
+                .first()
+            )
+            if sale is None:
+                return Response(
+                    {"status": "Venta no encontrada."}, status=status.HTTP_404_NOT_FOUND
+                )
+            if sale.is_canceled:
+                return Response(
+                    {"error": "La venta ya está cancelada."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if is_canceled:
+                if sale.has_return:
+                    return Response(
+                        {"error": "No se puede cancelar una venta con devoluciones."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                return self._cancel_full(request, sale)
+
+            if sale.reservation_in_progress:
+                return Response(
+                    {"error": "Un apartado en curso solo se puede cancelar completo."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            return self._return_partial(request, sale)
 
     def _refund_previous_days(self, request, sale, concept, amount):
         """Registra la salida de caja de hoy por dinero cobrado en días anteriores.
@@ -557,21 +587,14 @@ class SaleCancelView(APIView):
         El corte de caja usa el concepto (`Devolución venta #N` / `Devolución
         apartado #N`) para seguir contando esos pagos en su día original.
         """
-        if amount > 0:
-            CashFlow.objects.create(
-                store=sale.store,
-                concept=concept,
-                transaction_type="S",
-                amount=amount,
-                user=request.user,
-            )
+        register_cash_refund(sale, concept, amount, request.user)
 
     def _cancel_full(self, request, sale):
         if sale.sale_type == "A":
             return self._cancel_reservation(request, sale)
 
         logs = []
-        today = timezone.now().date()
+        today = timezone.localdate()
         with transaction.atomic():
             for ps in sale.products_sale.all():
                 sp = StoreProduct.objects.select_for_update().get(
@@ -606,7 +629,7 @@ class SaleCancelView(APIView):
         )
 
     def _cancel_reservation(self, request, sale):
-        today = timezone.now().date()
+        today = timezone.localdate()
 
         with transaction.atomic():
             # Pagos de días anteriores que ya se reflejaron en cortes pasados
@@ -649,56 +672,17 @@ class SaleCancelView(APIView):
         )
 
     def _return_partial(self, request, sale):
-        from decimal import Decimal
-        
-        products_data = request.data["products_to_return"]
-        products_to_return = ProductSale.objects.filter(id__in=products_data.keys())
-        if not products_to_return.exists():
-            return Response(
-                {"detail": "No se encontraron productos."}, status=status.HTTP_404_NOT_FOUND,
-            )
-
-        logs = []
-        with transaction.atomic():
-            for ps in products_to_return:
-                qty = Decimal(str(products_data.get(str(ps.pk), 0)))
-                ps.quantity -= qty
-                if ps.quantity <= 0:
-                    ps.delete()
-                else:
-                    ps.save()
-
-                sp = StoreProduct.objects.select_for_update().get(
-                    store=sale.store, product=ps.product
-                )
-                previous_stock = sp.stock
-                sp.stock += qty
-                sp.save()
-                logs.append(StoreProductLog(
-                    store_product=sp, user=request.user,
-                    previous_stock=previous_stock, updated_stock=sp.stock,
-                    action="E", movement="DE",
-                ))
-
-            new_total = sum(p.get_total() for p in sale.products_sale.all())
-            cash_back = sale.total - new_total
-
-            sale.total = new_total
-            sale.has_return = True
-            sale.reason_return = request.data.get("reason_return", "")
-            sale.save(update_fields=["total", "has_return", "reason_return"])
-            # Los pagos originales no se tocan: el dinero devuelto sale de la caja de hoy
-            self._refund_previous_days(
-                request, sale, f"Devolución venta #{sale.pk}", cash_back
-            )
-            StoreProductLog.objects.bulk_create(logs)
-
+        quantities, products_to_return = validate_return_quantities(
+            sale, request.data["products_to_return"]
+        )
+        cash_back = return_products(
+            sale, quantities, products_to_return, request.user,
+            request.data.get("reason_return", ""),
+        )
         return Response(
             {"sale": SaleSerializer(sale).data, "cash_back": cash_back},
             status=status.HTTP_200_OK,
         )
-        
-
 
 
 @method_decorator(get_store(), name="dispatch")

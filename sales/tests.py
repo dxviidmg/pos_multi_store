@@ -1,3 +1,80 @@
-from django.test import TestCase
+from datetime import datetime, timezone as dt_tz
+from decimal import Decimal
+from unittest import mock
 
-# Create your tests here.
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+from rest_framework.test import APIClient
+
+from products.models import Brand, Product, Store, StoreProduct
+from tenants.models import Tenant
+from .models import Payment, ProductSale, Sale
+from products.models import CashFlow
+
+User = get_user_model()
+
+
+class BaseSaleTests(TestCase):
+    def setUp(self):
+        mgr = User.objects.create_user("m1", password="x")
+        self.t = Tenant.objects.create(name="t", short_name="t", owner=mgr)
+        self.u = self.t.owner
+        self.s = Store.objects.create(tenant=self.t, name="s", store_type="T", manager=mgr)
+        b = Brand.objects.create(tenant=self.t, name="b")
+        self.p = Product.objects.create(brand=b, code="1", name="p", cost=5, unit_price=10)
+        StoreProduct.objects.filter(store=self.s, product=self.p).update(stock=10); self.sp = StoreProduct.objects.get(store=self.s, product=self.p)
+        self.c = APIClient()
+        self.c.force_authenticate(self.u)
+        self.h = {"HTTP_STORE_ID": str(self.s.id)}
+
+    def mk(self, **kw):
+        sale = Sale.objects.create(store=self.s, seller=self.u, total=20, **kw)
+        ps = ProductSale.objects.create(sale=sale, product=self.p, quantity=2, price=10)
+        Payment.objects.create(sale=sale, payment_method="EF", amount=20)
+        return sale, ps
+
+    def post(self, d):
+        return self.c.post("/api/sales/cancel/", d, format="json", **self.h)
+
+
+class SaleCancelTests(BaseSaleTests):
+    def test_all(self):
+        sale, ps = self.mk()
+        r = self.post({"id": sale.id, "is_canceled": True})
+        self.assertEqual(r.status_code, 200)
+        self.sp.refresh_from_db(); self.assertEqual(self.sp.stock, 12)
+        r = self.post({"id": sale.id, "is_canceled": True}); self.assertEqual(r.status_code, 400)
+        self.sp.refresh_from_db(); self.assertEqual(self.sp.stock, 12)
+        self.assertEqual(CashFlow.objects.count(), 0)
+
+    def test_partial_guards(self):
+        sale, ps = self.mk()
+        self.assertEqual(self.post({"id": sale.id, "products_to_return": {str(ps.id): 5}}).status_code, 400)
+        other, ops = self.mk()
+        self.assertEqual(self.post({"id": sale.id, "products_to_return": {str(ops.id): 1}}).status_code, 404)
+        self.assertEqual(self.post({"id": sale.id, "products_to_return": {str(ps.id): 1}}).status_code, 200)
+        self.assertEqual(self.post({"id": sale.id, "is_canceled": True}).status_code, 400)
+        self.assertEqual(CashFlow.objects.get().amount, 10)
+
+    def test_other_store(self):
+        sale, _ = self.mk()
+        u2 = User.objects.create_user("o2", password="x")
+        s2 = Store.objects.create(tenant=self.t, name="s2", store_type="T", manager=u2)
+        r = self.c.post("/api/sales/cancel/", {"id": sale.id, "is_canceled": True}, format="json", HTTP_STORE_ID=str(s2.id))
+        self.assertEqual(r.status_code, 404)
+
+    def test_reservation_frees_stock(self):
+        sale, _ = self.mk(reservation_in_progress=True, sale_type="A")
+        self.assertEqual(self.sp.calculate_available_stock(), 8)
+        self.assertEqual(self.post({"id": sale.id, "products_to_return": {"1": 1}}).status_code, 400)
+        self.assertEqual(self.post({"id": sale.id, "is_canceled": True}).status_code, 200)
+        self.assertEqual(self.sp.calculate_available_stock(), 10)
+
+    def test_tz(self):
+        sale, _ = self.mk()
+        # 20:00 hora México = 02:00 UTC del día siguiente
+        with mock.patch("django.utils.timezone.now", return_value=datetime(2026, 12, 10, 2, 0, tzinfo=dt_tz.utc)):
+            Payment.objects.filter(sale=sale).update(created_at=datetime(2026, 12, 9, 22, 0, tzinfo=dt_tz.utc))
+            self.post({"id": sale.id, "is_canceled": True})
+        self.assertEqual(CashFlow.objects.count(), 0)
+
