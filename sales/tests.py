@@ -204,3 +204,7 @@ class CashSummaryTests(BaseSaleTests):
     def test_summary_date_defaults_and_validates(self):
         self.assertEqual(self.c.get("/api/cash/summary/", **self.h).status_code, 200)
         self.assertEqual(self.c.get("/api/cash/summary/", {"date": "x"}, **self.h).status_code, 400)
+
+    def test_cannot_create_refund_cashflow(self):
+        r = self.c.post("/api/cash-flow/", {"concept": "Devolución venta #1", "transaction_type": "S", "amount": 5}, format="json", **self.h)
+        self.assertEqual(r.status_code, 400, r.data)
