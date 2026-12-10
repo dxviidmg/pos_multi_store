@@ -269,6 +269,7 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
   - Entradas de caja (inyecciones de efectivo, cambio, etc.).
   - Salidas de caja (gastos, retiros, etc.).
   - Total de entradas/salidas (neto del flujo de caja).
+  - Devoluciones del día (monto y número): línea informativa, ya incluidas en las salidas.
   - Total en caja (efectivo + neto de flujo de caja).
   - Total de ganancias (utilidad: (precio de venta − costo) × cantidad, para todas las ventas).
   - Número de ventas realizadas.
@@ -306,30 +307,43 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
 ## 9. Devoluciones y Cancelaciones
 
 ### 9.1 Cancelación Completa de Venta
-- Se puede cancelar una venta si:
-  - No es un apartado en progreso.
-  - El pago fue únicamente en efectivo.
-  - No ha sido previamente cancelada ni tiene devoluciones.
+- La operación solo aplica a ventas de la sucursal activa (`store-id`); en otra sucursal responde 404.
+- Se rechaza (400) si la venta:
+  - Ya está cancelada.
+  - Ya tiene devoluciones parciales.
 - Al cancelar:
   - Se devuelve el stock de todos los productos al inventario de la tienda.
   - Se genera log de entrada por devolución para cada producto.
   - Se eliminan los registros de productos de la venta.
   - Se marca la venta como cancelada con un motivo opcional.
-  - Se calcula el monto a devolver al cliente.
+  - Los pagos cobrados en días anteriores generan una salida de caja `Devolución venta #N` el día de la cancelación; los cobrados el mismo día no generan movimiento. Los días se calculan en la zona horaria del negocio.
+- La operación se bloquea sobre la venta, por lo que dos cancelaciones simultáneas no duplican stock ni caja.
 
 ### 9.2 Devolución Parcial
 - Se pueden devolver productos individuales de una venta sin cancelarla por completo.
-- Se indica qué productos devolver y en qué cantidad (se aceptan cantidades fraccionarias, p. ej. productos por peso).
+- Se indica qué productos devolver y en qué cantidad (se aceptan cantidades fraccionarias, p. ej. productos por peso). Las cantidades en 0 se ignoran.
+- Se rechaza (400/404) si:
+  - La venta está cancelada o es un apartado en curso.
+  - Algún producto no pertenece a la venta.
+  - La cantidad es negativa o mayor a la vendida.
 - El stock del producto devuelto se regresa al inventario.
 - Se recalcula el total de la venta descontando los productos devueltos.
-- Se actualiza el monto del pago al nuevo total.
+- Los pagos originales no se modifican; el dinero devuelto sale de la caja del día como `Devolución venta #N`.
 - Se marca la venta con `has_return = True` y un motivo de devolución.
 - Se calcula el monto a devolver al cliente (diferencia entre total original y nuevo total).
 
-### 9.3 Cancelación de Apartado
+### 9.3 Cambio de Mercancía
+- Al crear una venta se puede indicar `sale_exchange.id` (folio de la venta original) y, opcionalmente, `sale_exchange.products_to_return` (`{id de ProductSale: cantidad}`); sin él se devuelve toda la venta original.
+- La devolución de la venta original sigue las reglas de 9.2 y ocurre en la misma transacción que la venta nueva: si algo falla, no se guarda nada.
+- Se rechaza (400/404) si la venta original no es de la sucursal activa, está cancelada o es un apartado en curso.
+- La venta nueva registra sus pagos por el total; el neto del corte del día queda en la diferencia que paga el cliente.
+- `GET /api/sale/<id>/` incluye `refunded` (total actual de la venta) para mostrar el monto a devolver.
+
+### 9.4 Cancelación de Apartado
 - Si un apartado se cancela:
-  - No es necesario revertir stock (nunca se descontó).
-  - Los pagos de días anteriores que ya se reflejaron en cortes pasados generan un flujo de caja de salida para cuadrar números.
+  - Si estaba en curso no se revierte stock (nunca se descontó); si ya estaba liquidado, el stock regresa al inventario.
+  - Un apartado cancelado deja de contar como stock reservado.
+  - Los pagos de días anteriores que ya se reflejaron en cortes pasados generan una salida de caja `Devolución apartado #N`.
   - Se calcula el total pagado para devolver al cliente.
 
 ---
