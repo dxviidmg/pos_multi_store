@@ -1,14 +1,14 @@
 from collections import defaultdict
 
-from django.db.models import CharField, Exists, OuterRef, Q, Sum, Value
+from django.db.models import CharField, Count, DecimalField, Exists, F, OuterRef, Q, Sum, Value
 from django.db.models.functions import Cast, Concat, TruncDate
 
 from products.models import CashFlow
 from .models import Sale, Payment, ProductSale
 
 
-def _counted_payments(store):
-    """Pagos de la sucursal que cuentan en el corte de su día.
+def counted_payments(store_ids):
+    """Pagos de las sucursales (lista de ids) que cuentan en el corte de su día.
 
     Los de ventas canceladas no cuentan, salvo los cobrados antes del día de la
     devolución: ese dinero sí entró y la devolución sale de la caja del día en que
@@ -18,11 +18,11 @@ def _counted_payments(store):
     refunded_later = CashFlow.objects.filter(
         Q(concept=Concat(Value("Devolución venta #"), sale_id))
         | Q(concept=Concat(Value("Devolución apartado #"), sale_id)),
-        store=store,
+        store_id=OuterRef("sale__store_id"),
         transaction_type="S",
         created_at__date__gt=OuterRef("payment_date"),
     )
-    return Payment.objects.filter(sale__store=store).annotate(
+    return Payment.objects.filter(sale__store_id__in=store_ids).annotate(
         payment_date=TruncDate("created_at")
     ).annotate(
         refunded_later=Exists(refunded_later)
@@ -52,6 +52,12 @@ def calculate_cash_summary(store, date=None, start_date=None, end_date=None):
     total_expenses = transaction_sums.get("S", 0)
     net_cash_flow = total_income - total_expenses
 
+    # --- Devoluciones del período (informativo: ya están dentro de "Salidas") ---
+    refunds = CashFlow.objects.filter(
+        date_filter, store=store, transaction_type="S", concept__startswith="Devolución"
+    ).aggregate(total=Sum("amount"), count=Count("id"))
+    total_refunds = refunds["total"] or 0
+
     # --- Ventas ---
     sales_filter = Q(store=store, reservation_in_progress=False)
     sales = Sale.objects.filter(sales_filter & date_filter, is_canceled=False)
@@ -64,19 +70,19 @@ def calculate_cash_summary(store, date=None, start_date=None, end_date=None):
     total_profit = sum(sale.get_profit() for sale in sales)
 
     # --- Pagos de ventas normales (del período) ---
-    sale_payments = _counted_payments(store).filter(
+    sale_payments = counted_payments([store.id]).filter(
         sale__sale_type="V",
     ).filter(date_filter)
     total_sold = sale_payments.aggregate(total=Sum("amount"))["total"] or 0
 
     # --- Pagos de apartados (abonos del período) ---
-    reservation_payments = _counted_payments(store).filter(
+    reservation_payments = counted_payments([store.id]).filter(
         sale__sale_type="A",
     ).filter(date_filter)
     total_reservations = reservation_payments.aggregate(total=Sum("amount"))["total"] or 0
 
     # --- Todos los pagos del día (ventas + apartados) por método ---
-    all_payments = _counted_payments(store).filter(date_filter)
+    all_payments = counted_payments([store.id]).filter(date_filter)
 
     all_payments_grouped = all_payments.values("payment_method").annotate(
         total_amount=Sum("amount")
@@ -131,6 +137,11 @@ def calculate_cash_summary(store, date=None, start_date=None, end_date=None):
                 "cashflow_data": True,
             },
             {
+                "name": f"Devoluciones incluidas en Salidas ({refunds['count']})",
+                "amount": total_refunds,
+                "cashflow_data": True,
+            },
+            {
                 "name": "Total de E/S",
                 "amount": net_cash_flow,
                 "cashflow_data": True,
@@ -174,37 +185,28 @@ def calculate_cash_summary_by_department(
         department_id = None
 
     # --- Filtros de fecha ---
-    date_filter = Q(sale__store=store, sale__is_canceled=False)
-    date_filter2 = Q()
-
     if date:
-        date_filter &= Q(created_at__date=date)
         date_filter2 = Q(created_at__date=date)
     else:
-        date_filter &= Q(created_at__date__range=[start_date, end_date])
         date_filter2 = Q(created_at__date__range=[start_date, end_date])
 
-    # --- Pagos relacionados ---
-    related_payments = Payment.objects.filter(date_filter)
-    sales_ids = related_payments.values_list("sale_id", flat=True).distinct()
+    # --- Ventas creadas en el período (los apartados cuentan al liquidarse, en su día de creación) ---
+    period_sales = Sale.objects.filter(
+        date_filter2, store=store, is_canceled=False, reservation_in_progress=False
+    )
 
     # --- Productos vendidos ---
-    product_filter = Q(sale_id__in=sales_ids)
+    product_filter = Q(sale__in=period_sales)
     if department_id:
         product_filter &= Q(product__department=department_id)
 
-    products_sale = ProductSale.objects.filter(product_filter)
+    products_sale = ProductSale.objects.filter(product_filter).select_related("product")
 
-    # --- Agregaciones SQL si los campos existen ---
-    totals = products_sale.aggregate(total_received=Sum("price", default=0))
-    total_received = totals.get("total_received") or 0
+    total_received = products_sale.aggregate(
+        total=Sum(F("price") * F("quantity"), output_field=DecimalField())
+    )["total"] or 0
 
-    # --- Ganancia total (usa método Python si no es campo en BD) ---
-    try:
-        # Si el modelo no tiene un campo "profit", usa método
-        total_profit = sum(p.get_profit() for p in products_sale)
-    except Exception:
-        total_profit = 0
+    total_profit = sum(p.get_profit() for p in products_sale)
 
     # --- Ventas únicas y canceladas ---
     sale_count = products_sale.values("sale_id").distinct().count()
@@ -218,7 +220,8 @@ def calculate_cash_summary_by_department(
 
     # Agrupar montos reales por método
     payments_summary = (
-        related_payments.values("payment_method")
+        counted_payments([store.id]).filter(date_filter2)
+        .values("payment_method")
         .annotate(total=Sum("amount"))
         .values_list("payment_method", "total")
     )

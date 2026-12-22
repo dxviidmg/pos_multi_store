@@ -198,7 +198,7 @@ class StoreProduct(models.Model):
         stock_reserved_in_transfers = sum(transfer.quantity for transfer in transfers)
         stock_reserved_in_reservations = (
             self.store.sales
-            .filter(reservation_in_progress=True, products_sale__product=self.product)
+            .filter(reservation_in_progress=True, is_canceled=False, products_sale__product=self.product)
             .aggregate(total_quantity=Sum('products_sale__quantity'))['total_quantity'] or 0
         )
 

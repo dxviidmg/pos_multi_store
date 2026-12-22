@@ -32,6 +32,8 @@ class SaleSerializer(serializers.ModelSerializer):
     is_repeated = serializers.SerializerMethodField()
     reference = serializers.SerializerMethodField()
     paid = serializers.DecimalField(source='get_paid', max_digits=10, decimal_places=2, read_only=True)
+    # Monto que se devuelve al buscar la venta en un cambio de mercancía
+    refunded = serializers.DecimalField(source='total', max_digits=10, decimal_places=2, read_only=True)
     profit = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
 
     def get_is_cancelable(self, obj):

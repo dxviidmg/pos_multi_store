@@ -1,6 +1,6 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 from django.db import transaction
@@ -9,7 +9,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from rest_framework import status, viewsets
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import APIException, NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -21,9 +21,10 @@ from products.import_utils import (
     rename_store_product_columns,
     validate_quantities,
 )
-from products.models import CashFlow, Product, Store, StoreProduct
-from .cash_summary_utils import calculate_cash_summary
+from products.models import CashFlow, Product, Store, StoreProduct, StoreWorker
+from .cash_summary_utils import counted_payments, calculate_cash_summary
 from .models import Sale, ProductSale, Payment
+from .refunds import register_cash_refund, return_products, validate_return_quantities
 from .serializers import SaleSerializer, SaleCreateSerializer, SaleAuditSerializer
 from .tasks import get_sales_for_dashboard, get_cancellations_dashboard, get_department_dashboard, get_products_dashboard
 
@@ -51,6 +52,23 @@ def validate_excel_file(file_obj):
         raise ValueError("Tipo de archivo no válido")
     
     return True
+
+def can_manage_store(user, store):
+    """El owner opera en cualquier sucursal de su negocio; los demás, solo en la suya."""
+    if store is None:
+        return False
+    if store.tenant.owner_id == user.pk:
+        return True
+    return (
+        store.manager_id == user.pk
+        or StoreWorker.objects.filter(store=store, worker=user).exists()
+    )
+
+
+class DuplicateSale(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = {"error": "Venta duplicada detectada. Por favor espera un momento."}
+
 
 @method_decorator(get_store(), name="dispatch")
 # Create your views here.
@@ -121,21 +139,19 @@ class SaleViewSet(viewsets.ModelViewSet):
         payments_data = self.request.data.get("payments")
 
         reference_payment = self.request.data.get("reference_payment")
-        sale_exchange = self.request.data.get("sale_exchange")
+        sale_exchange = self.request.data.get("sale_exchange") or {}
 
         reservation_in_progress = self.request.data.get("reservation_in_progress")
 
         if not store_products_data:
-            return Response(
-                {"detail": "store_products is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise ValidationError({"error": "Falta la lista de productos."})
 
         if not reservation_in_progress and not payments_data:
-            return Response(
-                {"detail": "payment is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise ValidationError({"error": "Falta el pago de la venta."})
+
+        self._validate_payments(
+            payments_data or [], serializer.validated_data["total"], bool(reservation_in_progress)
+        )
 
         updated_store_products = []  # Lista para almacenar instancias de StoreProduct
         logs = []  # Lista para almacenar logs de StoreProductLog
@@ -152,10 +168,7 @@ class SaleViewSet(viewsets.ModelViewSet):
             products_sale__quantity=total_quantity,
             created_at__gte=timezone.now() - timedelta(seconds=2)
         ).exists():
-            return Response(
-                {"detail": "Venta duplicada detectada. Por favor espera un momento."},
-                status=status.HTTP_409_CONFLICT
-            )
+            raise DuplicateSale()
 
         # Usar una transacción para asegurar la atomicidad
         with transaction.atomic():
@@ -165,14 +178,13 @@ class SaleViewSet(viewsets.ModelViewSet):
                 
                 # Validar stock disponible
                 available_stock = product_store.calculate_available_stock()
+                if product_data["quantity"] <= 0:
+                    raise ValidationError({"error": "La cantidad debe ser mayor a 0."})
                 if available_stock < product_data["quantity"]:
-                    return Response(
-                        {
-                            "detail": f"Stock insuficiente para {product_store.product.name}. "
-                                     f"Disponible: {available_stock}, Solicitado: {product_data['quantity']}"
-                        },
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
+                    raise ValidationError({
+                        "error": f"Stock insuficiente para {product_store.product.name}. "
+                                 f"Disponible: {available_stock}, Solicitado: {product_data['quantity']}"
+                    })
 
                 previous_stock = product_store.stock
 
@@ -237,22 +249,8 @@ class SaleViewSet(viewsets.ModelViewSet):
                 }
                 Payment.objects.create(**data)
 
-            if "id" in sale_exchange:
-                created_dt = datetime.fromisoformat(sale_exchange['created_at']).date()
-                today = datetime.today().date()
-
-                if created_dt != today:
-                    cash_flow_data = {
-                        "amount": sale_exchange["refunded"],
-                        "transaction_type": "S",
-                        "concept": "Diferencia entre compra "
-                        + str(sale_instance.pk)
-                        + " devolución "
-                        + str(sale_exchange["id"]),
-                        "user": seller,
-                        "store": store,
-                    }
-                    CashFlow.objects.create(**cash_flow_data)
+            if sale_exchange and sale_exchange.get("id"):
+                self._return_exchange_sale(sale_exchange, store, seller)
 
         if reservation_in_progress:
             notify_store(store, store.tenant_id, {
@@ -268,6 +266,56 @@ class SaleViewSet(viewsets.ModelViewSet):
 
         return sale_instance
 
+    @staticmethod
+    def _validate_payments(payments_data, total, is_reservation):
+        """Valida los pagos al crear: venta paga exacto el total; apartado deja un abono menor."""
+        paid = Decimal("0")
+        for payment_data in payments_data:
+            if not isinstance(payment_data, dict):
+                raise ValidationError({"error": "Pago inválido."})
+            try:
+                amount = Decimal(str(payment_data.get("amount")))
+            except InvalidOperation:
+                raise ValidationError({"error": "Monto de pago inválido."})
+            if amount <= 0:
+                raise ValidationError({"error": "El monto de cada pago debe ser mayor a 0."})
+            if payment_data.get("payment_method") not in dict(Payment.PAYMENT_METHOD_CHOICES):
+                raise ValidationError({"error": "Método de pago inválido."})
+            paid += amount
+
+        if is_reservation:
+            if paid <= 0:
+                raise ValidationError({"error": "El apartado requiere un abono inicial."})
+            if paid >= total:
+                raise ValidationError({"error": "El abono cubre el total: registra una venta."})
+        elif paid != total:
+            raise ValidationError({"error": "Los pagos deben sumar exactamente el total de la venta."})
+
+    def _return_exchange_sale(self, sale_exchange, store, user):
+        """Cambio de mercancía: devuelve la venta original (todo o los productos indicados).
+
+        Corre dentro de la transacción de la venta nueva: si algo falla no se guarda nada.
+        """
+        original = (
+            Sale.objects.select_for_update()
+            .filter(id=sale_exchange["id"], store=store)
+            .first()
+        )
+        if original is None:
+            raise NotFound("Venta del cambio no encontrada.")
+        if original.is_canceled or original.reservation_in_progress:
+            raise ValidationError(
+                {"error": "La venta del cambio está cancelada o es un apartado en curso."}
+            )
+
+        raw_quantities = sale_exchange.get("products_to_return") or {
+            str(ps.pk): ps.quantity for ps in original.products_sale.all()
+        }
+        quantities, products_to_return = validate_return_quantities(original, raw_quantities)
+        return_products(
+            original, quantities, products_to_return, user, "Cambio de mercancía"
+        )
+
     def get_object(self):
         store = self.request.store
         sale_id = self.kwargs.get("pk")  # DRF usa "pk" aunque lo sobreescribas
@@ -278,69 +326,98 @@ class SaleViewSet(viewsets.ModelViewSet):
         except Sale.DoesNotExist:
             raise NotFound(detail="Sale not found for this store.")
 
-    def perform_update(self, serializer):
-        payment_data = self.request.data.get("payment")
+    def update(self, request, *args, **kwargs):
+        """Abono o liquidación de un apartado en curso.
 
+        El servidor decide si se liquida: solo cuando el abono cubre lo que falta.
+        """
+        payment_data = request.data.get("payment")
         if not payment_data:
             return Response(
                 {"detail": "payment is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        Payment.objects.create(**payment_data)
-        sale_instance = serializer.save()
+        try:
+            amount = Decimal(str(payment_data.get("amount")))
+        except InvalidOperation:
+            raise ValidationError({"error": "Monto inválido."})
+        payment_method = payment_data.get("payment_method")
+        if amount <= 0:
+            raise ValidationError({"error": "El monto debe ser mayor a 0."})
+        if payment_method not in dict(Payment.PAYMENT_METHOD_CHOICES):
+            raise ValidationError({"error": "Método de pago inválido."})
 
-        reservation_in_progress = self.request.data.get("reservation_in_progress")
+        settle = not request.data.get("reservation_in_progress")
+        store = request.store
+        user = request.user
 
-        if not reservation_in_progress:
+        with transaction.atomic():
+            sale = get_object_or_404(
+                Sale.objects.select_for_update(), id=kwargs.get("pk"), store=store
+            )
+            if sale.sale_type != "A" or not sale.reservation_in_progress or sale.is_canceled:
+                raise ValidationError({"error": "Solo se pueden abonar apartados en curso."})
 
-            store = self.request.store
-            seller = self.request.user
-            updated_store_products = []
-            logs = []
-            with transaction.atomic():
+            remaining = sale.total - sale.get_paid()
+            if settle and amount < remaining:
+                raise ValidationError({"error": "El pago no cubre lo que falta del apartado."})
+            if not settle and amount >= remaining:
+                raise ValidationError({"error": "El abono cubre el total: liquida el apartado."})
+            if settle and amount > remaining:
+                raise ValidationError({"error": "El monto excede lo que falta del apartado."})
 
-                for product_sale in sale_instance.products_sale.all():
+            # La referencia solo aplica a pagos que no son efectivo
+            Payment.objects.create(
+                sale=sale,
+                payment_method=payment_method,
+                amount=amount,
+                reference=payment_data.get("reference") if payment_method != "EF" else None,
+            )
+
+            if settle:
+                logs = []
+                for product_sale in sale.products_sale.all():
                     product_store = StoreProduct.objects.select_for_update().get(
                         store=store, product=product_sale.product
                     )
                     previous_stock = product_store.stock
-                    updated_stock = previous_stock - product_sale.quantity
-
-                    # Actualizar el stock del producto
-                    product_store.stock = updated_stock
-                    updated_store_products.append(product_store)
-
-                    # Crear el log correspondiente
+                    if previous_stock < product_sale.quantity:
+                        raise ValidationError(
+                            {"error": f"Stock insuficiente para {product_sale.product.name}."}
+                        )
+                    product_store.stock = previous_stock - product_sale.quantity
+                    product_store.save()
                     logs.append(
                         StoreProductLog(
                             store_product=product_store,
-                            user=seller,
+                            user=user,
                             previous_stock=previous_stock,
-                            updated_stock=(
-                                previous_stock
-                                if reservation_in_progress
-                                else updated_stock
-                            ),
+                            updated_stock=product_store.stock,
                             action="S",
                             movement="VE",
                         )
                     )
-
-                # Actualizar los stocks de los productos en una sola operación
-                if not reservation_in_progress:
-                    StoreProduct.objects.bulk_update(updated_store_products, ["stock"])
-                # Guardar los logs en la base de datos
                 StoreProductLog.objects.bulk_create(logs)
+                sale.reservation_in_progress = False
+                sale.save(update_fields=["reservation_in_progress"])
 
-        return sale_instance
+        return Response(SaleSerializer(sale).data)
 
 
 @method_decorator(get_store(), name="dispatch")
 class CashSummaryView(APIView):
     def get(self, request):
-        date = request.GET.get("date")
+        date = request.GET.get("date") or timezone.localdate().isoformat()
         store = request.store
+
+        try:
+            datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            return Response(
+                {"error": "Fecha inválida. Usa el formato AAAA-MM-DD."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         response_data = calculate_cash_summary(store, date)
 
@@ -420,10 +497,8 @@ class SaleImportValidationView(APIView):
             return Response(validation_results, status=status.HTTP_200_OK)
 
         except ValueError as e:
-            print(e)
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
-            print(e)
             return Response(
                 {"error": f"Unexpected error: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -461,74 +536,73 @@ class SaleImportView(APIView):
             validate_store_product_columns(df)
             df = rename_store_product_columns(df)
 
-            logs = []  # Lista para almacenar registros de StoreProductLog
+            with transaction.atomic():
+                logs = []  # Lista para almacenar registros de StoreProductLog
 
-            for _, row in df.iterrows():
-                code = row["code"]
-                quantity = row["quantity"]
+                for _, row in df.iterrows():
+                    code = row["code"]
+                    quantity = row["quantity"]
 
-                # Obtener el producto y la relación StoreProduct
-                product = Product.objects.get(code=code, brand__tenant=tenant)
-                store_product = StoreProduct.objects.select_for_update().get(product=product, store=store)
+                    # Obtener el producto y la relación StoreProduct
+                    product = Product.objects.get(code=code, brand__tenant=tenant)
+                    store_product = StoreProduct.objects.select_for_update().get(product=product, store=store)
 
-                previous_stock = store_product.stock
-                updated_stock = previous_stock - quantity
+                    previous_stock = store_product.stock
+                    updated_stock = previous_stock - quantity
 
-                # Validar que el stock no sea negativo
-                if updated_stock < 0:
-                    raise ValueError(
-                        f"Insufficient stock for product {product.name} (Code: {code})."
+                    # Validar que el stock no sea negativo
+                    if updated_stock < 0:
+                        raise ValueError(
+                            f"Insufficient stock for product {product.name} (Code: {code})."
+                        )
+
+                    # Actualizar el stock del producto
+                    store_product.stock = updated_stock
+                    store_product.save()
+
+                    # Crear el log correspondiente
+                    logs.append(
+                        StoreProductLog(
+                            store_product=store_product,
+                            user=seller,
+                            previous_stock=previous_stock,
+                            updated_stock=updated_stock,
+                            action="S",  # Acción: Salida
+                            movement="VE",  # Movimiento: Venta
+                        )
                     )
 
-                # Actualizar el stock del producto
-                store_product.stock = updated_stock
-                store_product.save()
-
-                # Crear el log correspondiente
-                logs.append(
-                    StoreProductLog(
-                        store_product=store_product,
-                        user=seller,
-                        previous_stock=previous_stock,
-                        updated_stock=updated_stock,
-                        action="S",  # Acción: Salida
-                        movement="VE",  # Movimiento: Venta
+                    # Calcular el total de la venta y registrar la venta
+                    total = product.unit_price * quantity
+                    sale_instance = Sale.objects.create(
+                        store=store, total=total, seller=seller
                     )
-                )
 
-                # Calcular el total de la venta y registrar la venta
-                total = product.unit_price * quantity
-                sale_instance = Sale.objects.create(
-                    store=store, total=total, seller=seller
-                )
+                    # Crear la relación ProductSale
+                    data = {
+                        "sale": sale_instance,
+                        "product": product,
+                        "quantity": quantity,
+                        "price": product.unit_price,
+                    }
+                    ProductSale.objects.create(**data)
 
-                # Crear la relación ProductSale
-                data = {
-                    "sale": sale_instance,
-                    "product": product,
-                    "quantity": quantity,
-                    "price": product.unit_price,
-                }
-                ProductSale.objects.create(**data)
+                    # Crear la relación Payment
+                    data = {
+                        "sale": sale_instance,
+                        "payment_method": "EF",  # Método de pago por defecto
+                        "amount": total,
+                    }
+                    Payment.objects.create(**data)
 
-                # Crear la relación Payment
-                data = {
-                    "sale": sale_instance,
-                    "payment_method": "EF",  # Método de pago por defecto
-                    "amount": total,
-                }
-                Payment.objects.create(**data)
-
-            # Guardar los logs en la base de datos
-            StoreProductLog.objects.bulk_create(logs)
+                # Guardar los logs en la base de datos
+                StoreProductLog.objects.bulk_create(logs)
 
             return Response({}, status=status.HTTP_200_OK)
 
         except ValueError as e:
-            print(e)
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
-            print(e)
             return Response(
                 {"error": f"Unexpected error: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -539,17 +613,52 @@ class SaleImportView(APIView):
 class SaleCancelView(APIView):
     def post(self, request):
         sale_id = request.data.get("id")
-        sale = get_object_or_404(Sale, id=sale_id)
+        is_canceled = request.data.get("is_canceled")
+        products_to_return = request.data.get("products_to_return")
 
-        if request.data.get("is_canceled"):
-            return self._cancel_full(request, sale)
-        elif request.data.get("products_to_return"):
-            return self._return_partial(request, sale)
-        else:
+        if not can_manage_store(request.user, request.store):
+            return Response(
+                {"error": "No tienes permiso para cancelar ventas en esta sucursal."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not is_canceled and not products_to_return:
             return Response(
                 {"detail": "Se requiere is_canceled o products_to_return."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        with transaction.atomic():
+            # Bloquea la venta para que dos cancelaciones simultáneas no dupliquen stock ni caja
+            sale = (
+                Sale.objects.select_for_update()
+                .filter(id=sale_id, store=request.store)
+                .first()
+            )
+            if sale is None:
+                return Response(
+                    {"status": "Venta no encontrada."}, status=status.HTTP_404_NOT_FOUND
+                )
+            if sale.is_canceled:
+                return Response(
+                    {"error": "La venta ya está cancelada."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if is_canceled:
+                if sale.has_return:
+                    return Response(
+                        {"error": "No se puede cancelar una venta con devoluciones."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                return self._cancel_full(request, sale)
+
+            if sale.reservation_in_progress:
+                return Response(
+                    {"error": "Un apartado en curso solo se puede cancelar completo."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            return self._return_partial(request, sale)
 
     def _refund_previous_days(self, request, sale, concept, amount):
         """Registra la salida de caja de hoy por dinero cobrado en días anteriores.
@@ -557,21 +666,14 @@ class SaleCancelView(APIView):
         El corte de caja usa el concepto (`Devolución venta #N` / `Devolución
         apartado #N`) para seguir contando esos pagos en su día original.
         """
-        if amount > 0:
-            CashFlow.objects.create(
-                store=sale.store,
-                concept=concept,
-                transaction_type="S",
-                amount=amount,
-                user=request.user,
-            )
+        register_cash_refund(sale, concept, amount, request.user)
 
     def _cancel_full(self, request, sale):
         if sale.sale_type == "A":
             return self._cancel_reservation(request, sale)
 
         logs = []
-        today = timezone.now().date()
+        today = timezone.localdate()
         with transaction.atomic():
             for ps in sale.products_sale.all():
                 sp = StoreProduct.objects.select_for_update().get(
@@ -606,7 +708,7 @@ class SaleCancelView(APIView):
         )
 
     def _cancel_reservation(self, request, sale):
-        today = timezone.now().date()
+        today = timezone.localdate()
 
         with transaction.atomic():
             # Pagos de días anteriores que ya se reflejaron en cortes pasados
@@ -649,56 +751,17 @@ class SaleCancelView(APIView):
         )
 
     def _return_partial(self, request, sale):
-        from decimal import Decimal
-        
-        products_data = request.data["products_to_return"]
-        products_to_return = ProductSale.objects.filter(id__in=products_data.keys())
-        if not products_to_return.exists():
-            return Response(
-                {"detail": "No se encontraron productos."}, status=status.HTTP_404_NOT_FOUND,
-            )
-
-        logs = []
-        with transaction.atomic():
-            for ps in products_to_return:
-                qty = Decimal(str(products_data.get(str(ps.pk), 0)))
-                ps.quantity -= qty
-                if ps.quantity <= 0:
-                    ps.delete()
-                else:
-                    ps.save()
-
-                sp = StoreProduct.objects.select_for_update().get(
-                    store=sale.store, product=ps.product
-                )
-                previous_stock = sp.stock
-                sp.stock += qty
-                sp.save()
-                logs.append(StoreProductLog(
-                    store_product=sp, user=request.user,
-                    previous_stock=previous_stock, updated_stock=sp.stock,
-                    action="E", movement="DE",
-                ))
-
-            new_total = sum(p.get_total() for p in sale.products_sale.all())
-            cash_back = sale.total - new_total
-
-            sale.total = new_total
-            sale.has_return = True
-            sale.reason_return = request.data.get("reason_return", "")
-            sale.save(update_fields=["total", "has_return", "reason_return"])
-            # Los pagos originales no se tocan: el dinero devuelto sale de la caja de hoy
-            self._refund_previous_days(
-                request, sale, f"Devolución venta #{sale.pk}", cash_back
-            )
-            StoreProductLog.objects.bulk_create(logs)
-
+        quantities, products_to_return = validate_return_quantities(
+            sale, request.data["products_to_return"]
+        )
+        cash_back = return_products(
+            sale, quantities, products_to_return, request.user,
+            request.data.get("reason_return", ""),
+        )
         return Response(
             {"sale": SaleSerializer(sale).data, "cash_back": cash_back},
             status=status.HTTP_200_OK,
         )
-        
-
 
 
 @method_decorator(get_store(), name="dispatch")
@@ -872,9 +935,8 @@ class StoresCashSummaryView(APIView):
 
         # 1 — Pagos de ventas normales agrupados por tienda y método
         sold_payments = (
-            Payment.objects.filter(
-                sale__store_id__in=store_ids,
-                sale__is_canceled=False,
+            counted_payments(store_ids)
+            .filter(
                 sale__sale_type="V",
                 created_at__date__range=date_range,
             )
@@ -887,9 +949,8 @@ class StoresCashSummaryView(APIView):
 
         # 1b — Pagos de apartados agrupados por tienda y método
         reserved_payments = (
-            Payment.objects.filter(
-                sale__store_id__in=store_ids,
-                sale__is_canceled=False,
+            counted_payments(store_ids)
+            .filter(
                 sale__sale_type="A",
                 created_at__date__range=date_range,
             )
@@ -1039,10 +1100,10 @@ class DuplicateSalesView(APIView):
         else:
             stores = Store.objects.filter(tenant=tenant)
 
-        today = datetime.today()
+        today = timezone.localdate()
 
         sales = Sale.objects.filter(
-            store__in=stores, is_canceled=False, created_at__date=today.date()
+            store__in=stores, is_canceled=False, created_at__date=today
         ).select_related("store").order_by("store", "pk")
 
         duplicates = [s for s in sales.iterator(chunk_size=500) if s.is_repeated()]

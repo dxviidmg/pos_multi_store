@@ -132,7 +132,8 @@ def annotate_stock_info(queryset: QuerySet) -> QuerySet:
     reserved_sales = ProductSale.objects.filter(
         product=OuterRef('product'),
         sale__store=OuterRef('store'),
-        sale__reservation_in_progress=True
+        sale__reservation_in_progress=True,
+        sale__is_canceled=False
     ).values('product', 'sale__store').annotate(
         total=Sum('quantity')
     ).values('total')
@@ -1165,6 +1166,11 @@ class CashFlowViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        # Solo el sistema crea devoluciones: el corte de caja las identifica por su concepto
+        if serializer.validated_data.get("concept", "").startswith("Devolución"):
+            raise ValidationError(
+                {"error": "Los movimientos de devolución los crea el sistema."}
+            )
         instance = serializer.save(store=request.store, user=request.user)
         response_serializer = CashFlowSerializer(instance)
         return Response(response_serializer.data, status=status.HTTP_201_CREATED)
