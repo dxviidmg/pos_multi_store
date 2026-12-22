@@ -9,7 +9,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from rest_framework import status, viewsets
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import APIException, NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -21,7 +21,7 @@ from products.import_utils import (
     rename_store_product_columns,
     validate_quantities,
 )
-from products.models import CashFlow, Product, Store, StoreProduct
+from products.models import CashFlow, Product, Store, StoreProduct, StoreWorker
 from .cash_summary_utils import counted_payments, calculate_cash_summary
 from .models import Sale, ProductSale, Payment
 from .refunds import register_cash_refund, return_products, validate_return_quantities
@@ -52,6 +52,23 @@ def validate_excel_file(file_obj):
         raise ValueError("Tipo de archivo no válido")
     
     return True
+
+def can_manage_store(user, store):
+    """El owner opera en cualquier sucursal de su negocio; los demás, solo en la suya."""
+    if store is None:
+        return False
+    if store.tenant.owner_id == user.pk:
+        return True
+    return (
+        store.manager_id == user.pk
+        or StoreWorker.objects.filter(store=store, worker=user).exists()
+    )
+
+
+class DuplicateSale(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = {"error": "Venta duplicada detectada. Por favor espera un momento."}
+
 
 @method_decorator(get_store(), name="dispatch")
 # Create your views here.
@@ -127,16 +144,14 @@ class SaleViewSet(viewsets.ModelViewSet):
         reservation_in_progress = self.request.data.get("reservation_in_progress")
 
         if not store_products_data:
-            return Response(
-                {"detail": "store_products is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise ValidationError({"error": "Falta la lista de productos."})
 
         if not reservation_in_progress and not payments_data:
-            return Response(
-                {"detail": "payment is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise ValidationError({"error": "Falta el pago de la venta."})
+
+        self._validate_payments(
+            payments_data or [], serializer.validated_data["total"], bool(reservation_in_progress)
+        )
 
         updated_store_products = []  # Lista para almacenar instancias de StoreProduct
         logs = []  # Lista para almacenar logs de StoreProductLog
@@ -153,10 +168,7 @@ class SaleViewSet(viewsets.ModelViewSet):
             products_sale__quantity=total_quantity,
             created_at__gte=timezone.now() - timedelta(seconds=2)
         ).exists():
-            return Response(
-                {"detail": "Venta duplicada detectada. Por favor espera un momento."},
-                status=status.HTTP_409_CONFLICT
-            )
+            raise DuplicateSale()
 
         # Usar una transacción para asegurar la atomicidad
         with transaction.atomic():
@@ -166,14 +178,13 @@ class SaleViewSet(viewsets.ModelViewSet):
                 
                 # Validar stock disponible
                 available_stock = product_store.calculate_available_stock()
+                if product_data["quantity"] <= 0:
+                    raise ValidationError({"error": "La cantidad debe ser mayor a 0."})
                 if available_stock < product_data["quantity"]:
-                    return Response(
-                        {
-                            "detail": f"Stock insuficiente para {product_store.product.name}. "
-                                     f"Disponible: {available_stock}, Solicitado: {product_data['quantity']}"
-                        },
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
+                    raise ValidationError({
+                        "error": f"Stock insuficiente para {product_store.product.name}. "
+                                 f"Disponible: {available_stock}, Solicitado: {product_data['quantity']}"
+                    })
 
                 previous_stock = product_store.stock
 
@@ -254,6 +265,31 @@ class SaleViewSet(viewsets.ModelViewSet):
             })
 
         return sale_instance
+
+    @staticmethod
+    def _validate_payments(payments_data, total, is_reservation):
+        """Valida los pagos al crear: venta paga exacto el total; apartado deja un abono menor."""
+        paid = Decimal("0")
+        for payment_data in payments_data:
+            if not isinstance(payment_data, dict):
+                raise ValidationError({"error": "Pago inválido."})
+            try:
+                amount = Decimal(str(payment_data.get("amount")))
+            except InvalidOperation:
+                raise ValidationError({"error": "Monto de pago inválido."})
+            if amount <= 0:
+                raise ValidationError({"error": "El monto de cada pago debe ser mayor a 0."})
+            if payment_data.get("payment_method") not in dict(Payment.PAYMENT_METHOD_CHOICES):
+                raise ValidationError({"error": "Método de pago inválido."})
+            paid += amount
+
+        if is_reservation:
+            if paid <= 0:
+                raise ValidationError({"error": "El apartado requiere un abono inicial."})
+            if paid >= total:
+                raise ValidationError({"error": "El abono cubre el total: registra una venta."})
+        elif paid != total:
+            raise ValidationError({"error": "Los pagos deben sumar exactamente el total de la venta."})
 
     def _return_exchange_sale(self, sale_exchange, store, user):
         """Cambio de mercancía: devuelve la venta original (todo o los productos indicados).
@@ -579,6 +615,12 @@ class SaleCancelView(APIView):
         sale_id = request.data.get("id")
         is_canceled = request.data.get("is_canceled")
         products_to_return = request.data.get("products_to_return")
+
+        if not can_manage_store(request.user, request.store):
+            return Response(
+                {"error": "No tienes permiso para cancelar ventas en esta sucursal."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         if not is_canceled and not products_to_return:
             return Response(

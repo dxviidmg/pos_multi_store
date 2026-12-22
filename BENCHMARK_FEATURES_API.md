@@ -211,6 +211,8 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
 - Un apartado es una venta marcada como "en progreso" (`reservation_in_progress = True`).
 - Al crear un apartado, el stock **NO se descuenta** de la tienda. En su lugar, el stock queda "reservado" y se resta del stock disponible para otras ventas.
 - El apartado se puede asociar a un cliente.
+- Al crearlo se exige un abono inicial mayor a 0 y menor al total; si cubre el total se rechaza (400) y debe registrarse como venta.
+- Al crear una venta normal los pagos deben sumar exactamente el total (400 si no); cada pago requiere monto mayor a 0 y método válido. Stock insuficiente, venta duplicada (409) y datos faltantes responden con error y no crean nada.
 
 ### 6.2 Abonos a Apartados
 - El cliente puede ir abonando al apartado con pagos parciales.
@@ -223,6 +225,7 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
 - Cuando el cliente completa el pago, el apartado se "liquida" (cambia a `reservation_in_progress = False`).
 - En ese momento se descuenta el stock de la tienda y se generan los logs de salida. Si falta stock, se rechaza y no se registra el pago.
 - El pago, el stock y los logs se guardan en una sola transacción: un apartado no se puede liquidar dos veces.
+- Casos de uso completos (venta de un pago, pago mixto y apartados de varios días) en [docs/CASOS_DE_USO_VENTAS_Y_CAJA.md](docs/CASOS_DE_USO_VENTAS_Y_CAJA.md).
 
 ### 6.4 Cancelación de Apartados
 - Si el cliente cancela, se maneja la devolución del dinero:
@@ -295,6 +298,7 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
 ### 8.3 Corte por Departamento
 - Filtrar el corte de caja por departamento de producto.
 - Muestra solo las ventas cuyos productos pertenecen al departamento seleccionado.
+- El total por departamento suma `precio × cantidad` de las ventas creadas en el periodo (un apartado liquidado cuenta en su día de creación, una sola vez); no incluye apartados en curso. Los pagos por método se cuentan en el día en que se cobraron.
 - Los totales por método de pago usan los mismos pagos contados que el corte individual. Las ventas por producto excluyen las canceladas, por lo que cambian si una venta se cancela después.
 
 ### 8.4 Flujo de Caja (Cash Flow)
@@ -344,6 +348,9 @@ SmartVenta es un sistema POS en la nube diseñado para negocios minoristas con m
 - Se rechaza (400/404) si la venta original no es de la sucursal activa, está cancelada o es un apartado en curso.
 - La venta nueva registra sus pagos por el total; el neto del corte del día queda en la diferencia que paga el cliente.
 - `GET /api/sale/<id>/` incluye `refunded` (total actual de la venta) para mostrar el monto a devolver.
+
+### 9.3.1 Permisos de Cancelación
+- El owner puede cancelar o devolver en cualquier sucursal de su negocio; encargados y vendedores solo en su propia sucursal (403 en otro caso).
 
 ### 9.4 Cancelación de Apartado
 - Si un apartado se cancela:

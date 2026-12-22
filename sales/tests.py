@@ -208,3 +208,98 @@ class CashSummaryTests(BaseSaleTests):
     def test_cannot_create_refund_cashflow(self):
         r = self.c.post("/api/cash-flow/", {"concept": "Devolución venta #1", "transaction_type": "S", "amount": 5}, format="json", **self.h)
         self.assertEqual(r.status_code, 400, r.data)
+
+
+class CreateValidationTests(BaseSaleTests):
+    def create(self, total, payments, reservation=False, qty=1):
+        return self.c.post("/api/sale/", {
+            "total": total,
+            "store_products": [{"id": self.sp.id, "quantity": qty, "price": total}],
+            "payments": payments,
+            "reservation_in_progress": reservation,
+        }, format="json", **self.h)
+
+    def test_sale_payments_must_match_total(self):
+        ef = lambda a: {"payment_method": "EF", "amount": a}
+        self.assertEqual(self.create(30, [ef(20)]).status_code, 400)
+        self.assertEqual(self.create(30, [ef(40)]).status_code, 400)
+        self.assertEqual(self.create(30, []).status_code, 400)
+        self.assertEqual(self.create(30, [{"payment_method": "XX", "amount": 30}]).status_code, 400)
+        self.assertEqual(Sale.objects.count(), 0)
+        self.sp.refresh_from_db(); self.assertEqual(self.sp.stock, 10)
+
+    def test_mixed_payments_ok(self):
+        r = self.create(30, [{"payment_method": "EF", "amount": 10}, {"payment_method": "TA", "amount": 20}])
+        self.assertEqual(r.status_code, 201, r.data)
+        self.sp.refresh_from_db(); self.assertEqual(self.sp.stock, 9)
+
+    def test_insufficient_stock_is_rejected(self):
+        r = self.create(300, [{"payment_method": "EF", "amount": 300}], qty=50)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(Sale.objects.count(), 0)
+
+    def test_reservation_needs_partial_payment(self):
+        ef = lambda a: {"payment_method": "EF", "amount": a}
+        self.assertEqual(self.create(30, [], reservation=True).status_code, 400)
+        self.assertEqual(self.create(30, [ef(30)], reservation=True).status_code, 400)
+        self.assertEqual(self.create(30, [ef(10)], reservation=True).status_code, 201)
+        self.sp.refresh_from_db(); self.assertEqual(self.sp.stock, 10)
+
+
+class DepartmentSummaryTests(BaseSaleTests):
+    def test_multi_day_payments_count_sale_once_by_quantity(self):
+        sale = Sale.objects.create(store=self.s, seller=self.u, total=100, sale_type="A")
+        ProductSale.objects.create(sale=sale, product=self.p, quantity=2, price=50)
+        two_days = timezone.now() - timezone.timedelta(days=2)
+        Sale.objects.filter(pk=sale.pk).update(created_at=two_days)
+        Payment.objects.create(sale=sale, payment_method="EF", amount=40)
+        Payment.objects.create(sale=sale, payment_method="EF", amount=60)
+        Payment.objects.filter(sale=sale, amount=40).update(created_at=two_days)
+
+        from .cash_summary_utils import calculate_cash_summary_by_department
+        today = timezone.localdate()
+        rows = {r["name"]: r["amount"] for r in calculate_cash_summary_by_department(self.s, date=today.isoformat())}
+        self.assertEqual(rows["Total en pagos"], 0)
+        self.assertEqual(rows["Efectivo"], 60)
+        day = two_days.astimezone(timezone.get_current_timezone()).date().isoformat()
+        rows = {r["name"]: r["amount"] for r in calculate_cash_summary_by_department(self.s, date=day)}
+        self.assertEqual(rows["Total en pagos"], 100)
+        self.assertEqual(rows["Numero de ventas"], 1)
+        self.assertEqual(rows["Efectivo"], 40)
+
+
+class CancelPermissionTests(BaseSaleTests):
+    def as_user(self, user):
+        c = APIClient(); c.force_authenticate(user)
+        return c
+
+    def cancel(self, client, sale):
+        return client.post("/api/sales/cancel/", {"id": sale.id, "is_canceled": True}, format="json", **self.h)
+
+    def test_outsider_cannot_cancel(self):
+        sale, _ = self.mk()
+        other_mgr = User.objects.create_user("m2", password="x")
+        t2 = Tenant.objects.create(name="t2", short_name="t2", owner=other_mgr)
+        self.assertEqual(self.cancel(self.as_user(t2.owner), sale).status_code, 403)
+        sale.refresh_from_db(); self.assertFalse(sale.is_canceled)
+
+    def test_worker_of_other_store_cannot_cancel(self):
+        from products.models import StoreWorker
+        sale, _ = self.mk()
+        mgr2 = User.objects.create_user("m3", password="x")
+        s2 = Store.objects.create(tenant=self.t, name="s2", store_type="T", manager=mgr2)
+        w = User.objects.create_user("w", password="x")
+        StoreWorker.objects.create(store=s2, worker=w, role="V")
+        self.assertEqual(self.cancel(self.as_user(w), sale).status_code, 403)
+        self.assertEqual(self.cancel(self.as_user(s2.manager), sale).status_code, 403)
+
+    def test_worker_and_owner_can_cancel(self):
+        from products.models import StoreWorker
+        sale, _ = self.mk()
+        w = User.objects.create_user("w2", password="x")
+        StoreWorker.objects.create(store=self.s, worker=w, role="V")
+        self.assertEqual(self.cancel(self.as_user(w), sale).status_code, 200)
+        sale2, _ = self.mk()
+        self.assertEqual(self.cancel(self.as_user(self.s.manager), sale2).status_code, 200)
+        sale3, _ = self.mk()
+        self.assertEqual(self.cancel(self.as_user(self.t.owner), sale3).status_code, 200)

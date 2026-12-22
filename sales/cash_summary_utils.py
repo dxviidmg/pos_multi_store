@@ -1,6 +1,6 @@
 from collections import defaultdict
 
-from django.db.models import CharField, Count, Exists, OuterRef, Q, Sum, Value
+from django.db.models import CharField, Count, DecimalField, Exists, F, OuterRef, Q, Sum, Value
 from django.db.models.functions import Cast, Concat, TruncDate
 
 from products.models import CashFlow
@@ -185,37 +185,28 @@ def calculate_cash_summary_by_department(
         department_id = None
 
     # --- Filtros de fecha ---
-    date_filter = Q(sale__store=store, sale__is_canceled=False)
-    date_filter2 = Q()
-
     if date:
-        date_filter &= Q(created_at__date=date)
         date_filter2 = Q(created_at__date=date)
     else:
-        date_filter &= Q(created_at__date__range=[start_date, end_date])
         date_filter2 = Q(created_at__date__range=[start_date, end_date])
 
-    # --- Pagos relacionados ---
-    related_payments = Payment.objects.filter(date_filter)
-    sales_ids = related_payments.values_list("sale_id", flat=True).distinct()
+    # --- Ventas creadas en el período (los apartados cuentan al liquidarse, en su día de creación) ---
+    period_sales = Sale.objects.filter(
+        date_filter2, store=store, is_canceled=False, reservation_in_progress=False
+    )
 
     # --- Productos vendidos ---
-    product_filter = Q(sale_id__in=sales_ids)
+    product_filter = Q(sale__in=period_sales)
     if department_id:
         product_filter &= Q(product__department=department_id)
 
-    products_sale = ProductSale.objects.filter(product_filter)
+    products_sale = ProductSale.objects.filter(product_filter).select_related("product")
 
-    # --- Agregaciones SQL si los campos existen ---
-    totals = products_sale.aggregate(total_received=Sum("price", default=0))
-    total_received = totals.get("total_received") or 0
+    total_received = products_sale.aggregate(
+        total=Sum(F("price") * F("quantity"), output_field=DecimalField())
+    )["total"] or 0
 
-    # --- Ganancia total (usa método Python si no es campo en BD) ---
-    try:
-        # Si el modelo no tiene un campo "profit", usa método
-        total_profit = sum(p.get_profit() for p in products_sale)
-    except Exception:
-        total_profit = 0
+    total_profit = sum(p.get_profit() for p in products_sale)
 
     # --- Ventas únicas y canceladas ---
     sale_count = products_sale.values("sale_id").distinct().count()

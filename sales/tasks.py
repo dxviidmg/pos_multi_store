@@ -73,7 +73,8 @@ def get_sales_for_dashboard(self, store_ids, year, month):
         sales_filter = {
             "store_id__in": store_ids,
             "created_at__year": year,
-            "is_canceled": False
+            "is_canceled": False,
+            "reservation_in_progress": False,
         }
 
         if month != '0':
